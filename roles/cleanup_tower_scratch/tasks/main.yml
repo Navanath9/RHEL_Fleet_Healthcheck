@@ -1,0 +1,49 @@
+---
+# roles/cleanup_tower_scratch/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Keep Tower scratch as a short-lived transit buffer.
+#           Deletes CHG subdirs older than scratch_retain_days (1 day).
+#           Creates a fresh subdir for the current change_window_id.
+#
+# RUNS ON : localhost (Tower controller node)
+#
+# DOES NOT: Wipe the entire base dir (that was the original bug).
+#           Touch any other CHG subdir that is still within retention.
+# NOTE    : ansible.builtin.find in Ansible 2.15 EE does NOT support
+#           mindepth/maxdepth — uses shell find instead for reliability.
+# ----------------------------------------------------------------
+
+- name: "SCRATCH | Ensure base directory exists"
+  ansible.builtin.file:
+    path: "{{ tower_scratch_base }}"
+    state: directory
+    mode: '0755'
+
+- name: "SCRATCH | Find subdirs older than {{ scratch_retain_days }} day(s)"
+  ansible.builtin.shell: |
+    find {{ tower_scratch_base }} -mindepth 1 -maxdepth 1 -type d \
+      -mtime +{{ scratch_retain_days }} 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  register:     stale_scratch_dirs
+  changed_when: false
+
+- name: "SCRATCH | Remove stale transit subdirs"
+  ansible.builtin.file:
+    path:  "{{ item }}"
+    state: absent
+  loop: "{{ stale_scratch_dirs.stdout_lines }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  when: stale_scratch_dirs.stdout_lines | length > 0
+
+- name: "SCRATCH | Remove existing subdir for {{ change_window_id }} (clean re-run)"
+  ansible.builtin.file:
+    path:  "{{ tower_scratch_dir }}"
+    state: absent
+
+- name: "SCRATCH | Create fresh transit subdir for {{ change_window_id }}"
+  ansible.builtin.file:
+    path:  "{{ tower_scratch_dir }}"
+    state: directory
+    mode:  '0755'

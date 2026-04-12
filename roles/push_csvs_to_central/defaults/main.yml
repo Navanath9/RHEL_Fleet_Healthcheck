@@ -1,0 +1,5 @@
+---
+# roles/push_csvs_to_central/defaults/main.yml
+tower_scratch_dir: "{{ tower_scratch_base }}/{{ change_window_id }}"
+central_indir:     "/tmp/all_pre_post_reports"
+central_server:    "apptuv9704.onprem.cloud.test.group"

@@ -1,0 +1,5 @@
+---
+# roles/cleanup_tower_scratch/defaults/main.yml
+tower_scratch_base:   "/scratch/rhel/unix_bau_pre_post_checks"
+tower_scratch_dir:    "{{ tower_scratch_base }}/{{ change_window_id }}"
+scratch_retain_days:  1

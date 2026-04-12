@@ -1,0 +1,98 @@
+---
+# roles/individual_prepost_check/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Run PRE or POST health check on a single fleet server.
+#           Copy the script, detect Python, run async, fetch CSV.
+#
+# RUNS ON : fleet_servers (one task set per host in parallel)
+# hc_mode : "pre"  — set in wf1_fleet.yml
+#            "post" — set in wf2_fleet.yml
+#
+# OUTPUT  : pre_HOSTNAME_TS.csv  (or post_HOSTNAME_TS.csv)
+#           written to OUTDIR = /tmp/prepostchecks/ on the server
+#           then fetched flat to Tower scratch/{{ change_window_id }}/
+# ----------------------------------------------------------------
+
+- name: "HC | Ensure script dir exists on {{ inventory_hostname }}"
+  ansible.builtin.file:
+    path:  "{{ target_script_dir }}"
+    state: directory
+    mode:  '0755'
+
+- name: "HC | Copy health check script to {{ inventory_hostname }}"
+  ansible.builtin.copy:
+    src:  "{{ playbook_dir }}/../scripts/{{ healthcheck_script }}"
+    dest: "{{ target_script_dir }}/{{ healthcheck_script }}"
+    mode: '0755'
+
+- name: "HC | Wipe previous run output dir on {{ inventory_hostname }}"
+  ansible.builtin.file:
+    path:  "{{ target_outdir }}"
+    state: absent
+
+- name: "HC | Create clean output dir on {{ inventory_hostname }}"
+  ansible.builtin.file:
+    path:  "{{ target_outdir }}"
+    state: directory
+    mode:  '0755'
+
+# ── Python interpreter detection ─────────────────────────────────
+# Belt-and-braces fallback — works on RHEL 6 (python2.6),
+# RHEL 7 (python2.7), RHEL 8/9 (python3) regardless of PATH.
+- name: "HC | Detect available Python executable on {{ inventory_hostname }}"
+  ansible.builtin.shell: |
+    for py in /usr/bin/python3 /usr/bin/python2.7 /usr/bin/python2.6 /usr/bin/python; do
+      [ -x "$py" ] && echo "$py" && break
+    done
+  register: python_exec
+  args:
+    executable: /bin/bash
+
+- name: "HC | Fail if no Python found on {{ inventory_hostname }}"
+  ansible.builtin.fail:
+    msg: "No Python interpreter found on {{ inventory_hostname }}. Checked python3, python2.7, python2.6, python."
+  when: python_exec.stdout | default('') | length == 0
+
+# ── Run health check ─────────────────────────────────────────────
+# NOTE: script takes only "pre" or "post" — change_window_id is NOT
+# a script argument. The script writes to its hardcoded OUTDIR
+# (/tmp/prepostchecks/). Per-window isolation is done via Tower
+# scratch and central subdirs, not via the script's output dir.
+- name: "HC | Run {{ hc_mode | upper }} health check on {{ inventory_hostname }}"
+  ansible.builtin.command: >
+    {{ python_exec.stdout }} {{ target_script_dir }}/{{ healthcheck_script }} {{ hc_mode }}
+  register:     check_run
+  ignore_errors: true
+
+- name: "HC | Show {{ hc_mode | upper }} script output for {{ inventory_hostname }}"
+  ansible.builtin.debug:
+    msg: "{{ check_run.stdout_lines | default([]) }}"
+
+- name: "HC | Fail if health check script failed on {{ inventory_hostname }}"
+  ansible.builtin.fail:
+    msg: >
+      Health check script exited non-zero on {{ inventory_hostname }}.
+      stderr: {{ check_run.stderr | default('(empty)') }}
+  when: check_run.rc | default(0) != 0
+
+- name: "HC | Find CSV output on {{ inventory_hostname }}"
+  ansible.builtin.shell: |
+    ls -1t {{ target_outdir }}/{{ hc_mode }}_*.csv 2>/dev/null | head -1
+  args:
+    executable: /bin/bash
+  register:     csv_file
+  changed_when: false
+
+- name: "HC | Fail if no CSV produced on {{ inventory_hostname }}"
+  ansible.builtin.fail:
+    msg: >
+      No {{ hc_mode }}_*.csv found in {{ target_outdir }} on {{ inventory_hostname }}.
+      Script stdout: {{ check_run.stdout | default('(empty)') }}
+  when: csv_file.stdout | trim == ""
+
+- name: "HC | Fetch CSV from {{ inventory_hostname }} to Tower scratch"
+  ansible.builtin.fetch:
+    src:             "{{ csv_file.stdout | trim }}"
+    dest:            "{{ tower_scratch_dir }}/"
+    flat:            true
+    fail_on_missing: true

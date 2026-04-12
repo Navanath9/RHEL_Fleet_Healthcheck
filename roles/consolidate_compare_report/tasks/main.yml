@@ -1,0 +1,166 @@
+---
+# roles/consolidate_compare_report/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Generate the consolidated COMPARE report on central.
+#           This is the main deliverable of the entire workflow.
+#           Requires BOTH pre_*.csv and post_*.csv to be present
+#           in {{ central_indir }}/{{ change_window_id }}/
+#
+# RUNS ON : central server — Play 4 of wf2_consolidate.yml
+#
+# SCRIPT INVOCATION:
+#   python script.py compare {{ central_indir }}/{{ change_window_id }} \
+#                    --out-dir {{ central_outdir }}/{{ change_window_id }}
+#
+# OUTPUT  : consolidated_compare_TS.html
+#           consolidated_compare_TS_summary.csv
+#           consolidated_compare_TS_detail.csv
+#           written to {{ central_outdir }}/{{ change_window_id }}/
+# ----------------------------------------------------------------
+ 
+- name: "Ensure /tmp/scripts directory exists on central server"
+  ansible.builtin.file:
+    path: /tmp/scripts
+    state: directory
+    mode: '0755'
+
+- name: "Ensure central indir exists for {{ change_window_id }}"
+  ansible.builtin.file:
+    path: "{{ central_indir }}/{{ change_window_id }}"
+    state: directory
+    mode: '0755'
+
+- name: "Ensure central outdir exists for {{ change_window_id }}"
+  ansible.builtin.file:
+    path: "{{ central_outdir }}/{{ change_window_id }}"
+    state: directory
+    mode: '0755'
+
+- name: "Copy consolidation Python script to central server"
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../scripts/{{ consolidate_script }}"
+    dest: "{{ script_path }}"
+    mode: '0755'
+
+- name: "Check if consolidation script was copied successfully on central server"
+  ansible.builtin.stat:
+    path: "{{ script_path }}"
+  register: file_status
+
+- name: "Confirm script copy successful on {{ inventory_hostname }}"
+  debug:
+    msg: "Consolidated script copied on {{ inventory_hostname }}"
+  when: file_status.stat.exists
+
+- name: "Fail if script copy unsuccessful on {{ inventory_hostname }}"
+  fail:
+    msg: "Consolidated script NOT copied on {{ inventory_hostname }}"
+  when: not file_status.stat.exists
+
+- name: "Remove existing fixed-name COMPARE report if present"
+  ansible.builtin.file:
+    path: "{{ central_outdir }}/{{ change_window_id }}/consolidated_compare_report.html"
+    state: absent
+
+- name: "Capture existing COMPARE HTML report files before script execution"
+  ansible.builtin.shell: |
+    ls -1 {{ central_outdir }}/{{ change_window_id }}/consolidated_compare_*_report.html 2>/dev/null || true
+  register: report_files_before
+  args:
+    executable: /bin/bash
+
+# ── Python interpreter detection ────────────────────────────────
+- name: "Detect available Python executable on {{ inventory_hostname }}"
+  ansible.builtin.shell: |
+    for py in /usr/bin/python3 /usr/bin/python2.7 /usr/bin/python2.6 /usr/bin/python; do
+      [ -x "$py" ] && echo "$py" && break
+    done
+  register: python_exec
+  args:
+    executable: /bin/bash
+
+- name: "Fail if no Python found on {{ inventory_hostname }}"
+  fail:
+    msg: "No Python interpreter found on {{ inventory_hostname }}."
+  when: python_exec.stdout | default('') | length == 0
+
+# ── Run COMPARE script ───────────────────────────────────────────
+- name: "Run consolidated COMPARE script on {{ inventory_hostname }}"
+  ansible.builtin.command: >
+    {{ python_exec.stdout }} {{ script_path }}
+    compare
+    {{ central_indir }}/{{ change_window_id }}
+    --out-dir {{ central_outdir }}/{{ change_window_id }}
+  register: script_consolidated
+
+- name: "Show consolidation script output"
+  debug:
+    msg: "{{ script_consolidated.stdout_lines }}"
+
+- name: "Capture COMPARE HTML report files after script execution"
+  ansible.builtin.shell: |
+    ls -1 {{ central_outdir }}/{{ change_window_id }}/consolidated_compare_*_report.html 2>/dev/null || true
+  register: report_files_after
+  args:
+    executable: /bin/bash
+  when: script_consolidated is succeeded
+
+- name: "Identify newly generated COMPARE report files"
+  set_fact:
+    new_report_files: "{{ report_files_after.stdout_lines | difference(report_files_before.stdout_lines) }}"
+  when: script_consolidated is succeeded
+
+- name: "Set permissions of newly generated COMPARE report file(s) to 0755"
+  ansible.builtin.shell: |
+    {% for file in new_report_files %}
+    chmod 755 {{ file }}
+    {% endfor %}
+  args:
+    executable: /bin/bash
+  when: new_report_files | length > 0
+
+- name: "Display newly generated COMPARE report filenames"
+  ansible.builtin.shell: |
+    echo "Newly generated COMPARE report files:"
+    {% for file in new_report_files %}
+    echo "{{ file }}"
+    {% endfor %}
+  args:
+    executable: /bin/bash
+  register: display_output
+  when: new_report_files | length > 0
+
+- name: "Display COMPARE report filenames"
+  debug:
+    msg:
+      - "{{ display_output.stdout_lines[0] }}"
+      - "{{ display_output.stdout_lines[1] }}"
+  when: new_report_files | length > 0
+
+- name: "Find the most recent COMPARE report file"
+  shell: |
+    ls -t {{ central_outdir }}/{{ change_window_id }} | head -n 1
+  register: recent_file
+
+- name: "Copy most recent COMPARE report to fixed filename on central server"
+  copy:
+    src: "{{ central_outdir }}/{{ change_window_id }}/{{ recent_file.stdout }}"
+    dest: "{{ central_outdir }}/{{ change_window_id }}/consolidated_compare_report.html"
+    force: yes
+    remote_src: yes
+
+- name: "Set permissions on fixed-name COMPARE report file"
+  shell: |
+    chmod 755 "{{ central_outdir }}/{{ change_window_id }}/consolidated_compare_report.html"
+
+- name: "Capture fixed-name COMPARE report file details after permission change"
+  shell: |
+    ls -lt "{{ central_outdir }}/{{ change_window_id }}/consolidated_compare_report.html"
+  register: renamed_file_perm
+
+- name: "Display fixed-name COMPARE report filename and permissions"
+  debug:
+    msg:
+      - "★ Consolidated COMPARE report complete for {{ change_window_id }}"
+      - "Location on central server ({{ inventory_hostname }}):"
+      - "{{ renamed_file_perm.stdout_lines }}"

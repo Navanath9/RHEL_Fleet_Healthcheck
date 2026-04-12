@@ -1,0 +1,101 @@
+---
+# ================================================================
+# playbooks/wf1_consolidate.yml
+# ================================================================
+# Tower Job Template : WF1-Step3-Consolidate-PRE
+# Part of Workflow   : WF1-Pre-Maintenance
+# Runs               : AFTER wf1_fleet.yml (on success — ALL slices done)
+# ----------------------------------------------------------------
+# TOWER SETTINGS (set exactly as shown):
+#   Playbook   : playbooks/wf1_consolidate.yml
+#   Inventory  : unix_RHEL-HC_Server_Inventory
+#   Forks      : 1
+#   Job Slicing: 1  ← NEVER change — localhost+central must run once only
+#   Timeout    : 900
+#   Survey     : disabled (change_window_id inherited from Workflow Template)
+#   Credentials: lhop_proxy + unix_cred
+#   EE         : lbg_ansible_kyndryl-2.15_calin
+# ----------------------------------------------------------------
+# What this playbook does (4 plays):
+#   Play 1 — Establish SOCKS tunnel (localhost)
+#   Play 2 — Push ALL PRE CSVs from Tower scratch → central       ← KEY FIX
+#   Play 3 — Generate consolidated PRE report on central
+#   Play 4 — Publish PRE report to Apache on central
+#
+# ── WHY THE PUSH IS HERE AND NOT IN wf1_fleet.yml ───────────────
+# This playbook always runs with Job Slicing = 1.  It is launched
+# by Tower only after ALL fleet slice workers have completed
+# successfully.  At that point:
+#
+#   1. 'central' is fully in inventory scope — push will not skip
+#   2. Every CSV from every server is already on Tower scratch
+#      (fetched by individual_prepost_check across all slices)
+#   3. A single sequential push transfers the complete fleet's
+#      CSVs to central in one operation — no race conditions,
+#      no partial transfers, no silent skips
+#
+# This design is durable regardless of fleet size or slice count:
+#   - Adding more servers only changes how many CSVs are on scratch
+#   - Adding more slices does not affect this playbook at all
+#   - The push_csvs_to_central role verifies CSV count before and
+#     after the transfer and fails loudly if scratch is empty
+# ================================================================
+
+# ── Play 1: SOCKS tunnel ────────────────────────────────────────
+# Required so Play 2 (push to central) can reach the central server.
+# Each Job Template runs in its own EE container — the tunnel from
+# wf1_fleet.yml does NOT carry over.
+- name: "WF1 Consolidate 1/4 — Establish SOCKS tunnel"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    acc_id:         "{{ blueid_shortcode }}"
+    transaction_id: "{{ tower_job_id }}"
+  roles:
+    - role: ansible-role-event-socks-tunnel
+
+# ── Play 2: Push ALL PRE CSVs from Tower scratch → central ──────
+# Transfers every pre_*.csv from Tower scratch to central server.
+# Safe here because:
+#   - Job Slicing = 1 on this template → 'central' is in scope
+#   - All fleet slice workers are done → all CSVs are on scratch
+#   - Single push → no concurrent write conflicts on central
+#   - Role verifies CSV count on scratch before pushing
+#   - Role verifies CSV count on central after pushing
+#   - Role fails loudly with a clear message if either count is 0
+- name: "WF1 Consolidate 2/4 — Push PRE CSVs from Tower scratch to central"
+  hosts: central
+  gather_facts: false
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  roles:
+    - push_csvs_to_central
+
+# ── Play 3: Generate consolidated PRE report ─────────────────────
+# Runs the Python consolidation script on central.
+# Input:  {{ central_indir }}/{{ change_window_id }}/pre_*.csv
+# Output: {{ central_outdir }}/{{ change_window_id }}/consolidated_pre_report.html
+- name: "WF1 Consolidate 3/4 — Generate consolidated PRE report on central"
+  hosts: central
+  gather_facts: false
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  vars:
+    consolidate_mode: "pre"
+  roles:
+    - consolidate_prepost_report_on_central_server
+
+# ── Play 4: Publish PRE report to Apache ────────────────────────
+# Copies the PRE report into Apache docroot on central and updates
+# the index.html landing page.  POST and COMPARE reports do not
+# exist yet — they are generated in WF2 after maintenance.
+# Access: http://apptuv9704/healthcheck-reports/
+- name: "WF1 Consolidate 4/4 — Publish PRE report to Apache on central server"
+  hosts: central
+  gather_facts: true
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  vars:
+    report_files:
+      - "consolidated_pre_report.html"
+  roles:
+    - publish_reports_to_apache

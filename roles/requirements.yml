@@ -1,0 +1,30 @@
+---
+# /roles/requirements.yml
+# Install with: ansible-galaxy install -r requirements.yml -p ./roles/
+#
+# The SOCKS tunnel role MUST be vendored into this repo before first use.
+# It is not public — clone from the internal GitHub instance.
+#
+# Clone command:
+#   git clone https://githubprod.ibmsl.cloud.group/ventusprod/ansible-role-event-socks-tunnel.git \
+#             roles/ansible-role-event-socks-tunnel
+#
+# All other roles are local to this repo (no galaxy install needed).
+ 
+# tasks file for ansible-template-role
+- name: ansible-role-event-socks-tunnel
+  src: git+https://githubprod.ibmsl.cloud.group/ventusprod/ansible-role-event-socks-tunnel.git
+  version: master
+
+- name: lbg_tower_to_sfs_upload
+  src: git+https://githubprod.ibmsl.cloud.group/ventusprod/lbg_tower_to_sfs_upload.git
+  version: master
+    
+# tasks to check validity of SNOW records before executing the playbook
+- name: snow-record-validation
+  src: git+https://githubprod.ibmsl.cloud.group/ventusprod/automation-role-snow-record-validation.git  
+  version: main
+
+- name: lbg_server_to_tower_upload
+  src: git+https://githubprod.ibmsl.cloud.group/ventusprod/lbg_server_to_tower_upload.git
+  version: master

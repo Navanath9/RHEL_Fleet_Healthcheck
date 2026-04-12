@@ -1,0 +1,70 @@
+---
+# ================================================================
+# playbooks/wf2_fleet.yml
+# ================================================================
+# Tower Job Template : WF2-Step1-Fleet-POST
+# Part of Workflow   : WF2-Post-Maintenance
+# Runs               : FIRST step in WF2 workflow
+# Followed by        : wf2_consolidate.yml (WF2-Step2) on success
+# ----------------------------------------------------------------
+# TOWER SETTINGS (set exactly as shown):
+#   Playbook   : playbooks/wf2_fleet.yml
+#   Inventory  : unix_RHEL-HC_Server_Inventory
+#   Forks      : same value as WF1-Step2-Fleet-PRE
+#   Job Slicing: same value as WF1-Step2-Fleet-PRE
+#   Timeout    : 3600
+#   Survey     : disabled (change_window_id inherited from Workflow Template)
+#   Credentials: lhop_proxy + unix_cred
+#   EE         : lbg_ansible_kyndryl-2.15_calin
+# ----------------------------------------------------------------
+# What this playbook does (2 plays):
+#   Play 1 — Establish SOCKS tunnel (localhost)
+#   Play 2 — Run POST health check on fleet servers
+#             Fetch CSV flat to Tower scratch/{{ change_window_id }}/
+#
+# ── WHY THERE IS NO PUSH PLAY HERE ──────────────────────────────
+# Identical reason as wf1_fleet.yml — Tower job slicing gives each
+# slice worker only its fleet_servers subset.  The 'central' group
+# is never in scope inside a slice worker, so any "hosts: central"
+# play silently skips with "no hosts matched" on every slice.
+#
+# The push is done once in wf2_consolidate.yml (Play 2) which runs
+# with Job Slicing = 1 after ALL slice workers finish.  At that
+# point every post_*.csv is on Tower scratch and 'central' is fully
+# in inventory scope for a safe, complete, sequential push.
+#
+# This is durable irrespective of fleet size or slice count.
+# ================================================================
+
+# ── Play 1: SOCKS tunnel ─────────────────────────────────────────
+# Required for fleet server connectivity via lhop_proxy.
+# Each Job Template runs in its own EE container — tunnel from
+# any prior template does NOT carry over.
+- name: "WF2 Fleet 1/2 — Establish SOCKS tunnel"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    acc_id:         "{{ blueid_shortcode }}"
+    transaction_id: "{{ tower_job_id }}"
+  roles:
+    - role: ansible-role-event-socks-tunnel
+
+# ── Play 2: POST health check on fleet servers ──────────────────
+# Runs 64 checks per server in parallel across this slice.
+# Each host fetches its CSV flat into Tower scratch:
+#   {{ tower_scratch_base }}/{{ change_window_id }}/post_HOSTNAME_TS.csv
+# CSVs accumulate across all slices on the shared Tower scratch path.
+# Push to central happens once in wf2_consolidate.yml after all
+# slices complete — never here.
+- name: "WF2 Fleet 2/2 — Run POST health checks on fleet servers"
+  hosts: fleet_servers
+  gather_facts: false
+  max_fail_percentage: 20
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  vars:
+    hc_mode: "post"
+  roles:
+    - individual_prepost_check
+

@@ -1,0 +1,64 @@
+---
+# roles/cleanup_central_server/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Age-based archival of stale CHG subdirs on central.
+#           ZIPs CHG subdirs older than central_retain_days (30).
+#           Retains last archive_keep_count (6) ZIPs.
+#           Also removes the corresponding Apache published subdir
+#           so the web index stays in sync with the archive.
+#
+# RUNS ON : central server — Play 5 of wf2_consolidate.yml
+# ----------------------------------------------------------------
+
+- name: "CENTRAL CLEANUP | Ensure archive directory exists"
+  ansible.builtin.file:
+    path:  "{{ archive_base_dir }}"
+    state: directory
+    mode:  '0755'
+
+- name: "CENTRAL CLEANUP | Find indir CHG subdirs older than {{ central_retain_days }} days"
+  ansible.builtin.shell: |
+    find {{ central_indir }} -mindepth 1 -maxdepth 1 -type d \
+      -mtime +{{ central_retain_days }} 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  register:     stale_chg_indirs
+  changed_when: false
+
+- name: "CENTRAL CLEANUP | ZIP each stale indir CHG subdir"
+  community.general.archive:
+    path:   "{{ item }}"
+    dest:   "{{ archive_base_dir }}/{{ item | basename }}_{{ ansible_date_time.date }}.zip"
+    format: zip
+    mode:   '0640'
+    remove: true
+  loop: "{{ stale_chg_indirs.stdout_lines }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  when: stale_chg_indirs.stdout_lines | length > 0
+
+- name: "CENTRAL CLEANUP | Remove corresponding outdir subdirs for archived windows"
+  ansible.builtin.file:
+    path:  "{{ central_outdir }}/{{ item | basename }}"
+    state: absent
+  loop: "{{ stale_chg_indirs.stdout_lines }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  when: stale_chg_indirs.stdout_lines | length > 0
+
+- name: "CENTRAL CLEANUP | Remove Apache published subdir for archived windows"
+  ansible.builtin.file:
+    path:  "{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ item | basename }}"
+    state: absent
+  loop: "{{ stale_chg_indirs.stdout_lines }}"
+  loop_control:
+    label: "{{ item | basename }}"
+  when: stale_chg_indirs.stdout_lines | length > 0
+
+- name: "CENTRAL CLEANUP | Retain only last {{ archive_keep_count }} ZIP files"
+  ansible.builtin.shell: |
+    ls -1t {{ archive_base_dir }}/*.zip 2>/dev/null | \
+    tail -n +{{ archive_keep_count | int + 1 }} | xargs -r rm -f
+  args:
+    executable: /bin/bash
+  changed_when: false

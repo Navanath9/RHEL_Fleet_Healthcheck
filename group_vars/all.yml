@@ -1,0 +1,45 @@
+---
+# ============================================================
+# group_vars/all.yml  —  Single source of truth for all vars
+# ============================================================
+# All paths use change_window_id as a subdir so concurrent
+# change windows never collide.  change_window_id is supplied
+# via Tower Survey at job launch (e.g. CHG0123456).
+# ============================================================
+
+# ── Target server paths (must match OUTDIR constant in the script) ──
+# IMPORTANT: The health check script hardcodes OUTDIR = /tmp/prepostchecks
+# Do NOT add /{{ change_window_id }} here — the script doesn't know about CHG IDs.
+# Per-window isolation is handled by Tower scratch and central subdirs instead.
+target_script_dir: "/tmp/scripts"
+target_outdir:     "/tmp/prepostchecks"    # matches OUTDIR in script exactly
+
+# ── Tower node scratch (transit buffer — NOT long-term store) ──
+tower_scratch_base: "/scratch/rhel/unix_bau_pre_post_checks"
+tower_scratch_dir:  "{{ tower_scratch_base }}/{{ change_window_id }}"
+scratch_retain_days: 1          # transit only — next WF1 clears yesterday's subdir
+
+# ── Central server ──
+central_server:  "apptuv9704.onprem.cloud.test.group"   # update as needed
+central_indir:   "/tmp/all_pre_post_reports"            # per-window: .../{{ change_window_id }}/
+central_outdir:  "/tmp/consolidated_reports"            # per-window: .../{{ change_window_id }}/
+archive_base_dir: "/tmp/rhel_healthcheck_archives"
+
+# ── Central retention policy ──
+central_retain_days: 30         # live CHG subdirs kept 30 days on central
+archive_keep_count:  6          # keep last 6 ZIPs (~6 months history)
+
+# ── Scripts ──
+healthcheck_script:  "rhel_pre_post_compare_healthchecks.py"
+consolidate_script:  "rhel_consolidate_pre_post_compare_healthcheck.py"
+script_path:         "/tmp/scripts/rhel_consolidate_pre_post_compare_healthcheck.py"
+
+# ── Apache report publishing ──
+# Apache is active on apptuv9704 (ports 80 + 443, RHEL default docroot)
+apache_docroot:         "/var/www/htdocs"
+apache_reports_subdir:  "healthcheck-reports"
+# Access: http://apptuv9704/healthcheck-reports/             ← top-level index (all CHGs)
+#          http://apptuv9704/healthcheck-reports/<change_window_id>/  ← per-CHG reports
+
+# ── Fleet fault tolerance ──
+fleet_max_fail_pct: 20          # abort if >20% of hosts fail

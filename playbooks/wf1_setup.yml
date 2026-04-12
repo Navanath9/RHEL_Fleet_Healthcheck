@@ -1,0 +1,68 @@
+---
+# ================================================================
+# playbooks/wf1_setup.yml
+# ================================================================
+# Tower Job Template : WF1-Step1-Setup
+# Part of Workflow   : WF1-Pre-Maintenance
+# Runs               : BEFORE wf1_fleet.yml
+# ----------------------------------------------------------------
+# TOWER SETTINGS (set exactly as shown):
+#   Playbook   : playbooks/wf1_setup.yml
+#   Inventory  : unix_RHEL-HC_Server_Inventory
+#   Forks      : 1
+#   Job Slicing: 1  ← NEVER change — localhost+central must run once only
+#   Timeout    : 600
+#   Survey     : disabled (change_window_id inherited from Workflow Template)
+#   Credentials: lhop_proxy + unix_cred
+#   EE         : lbg_ansible_kyndryl-2.15_calin
+# ----------------------------------------------------------------
+# What this playbook does (3 plays):
+#   Play 1 — Establish SOCKS tunnel       (localhost)
+#   Play 2 — Create Tower scratch subdir  (localhost)
+#   Play 3 — Create central indir subdir  (central)
+#            No wipe of other CHG subdirs — they are safe
+# ================================================================
+ 
+# ── Play 1: SOCKS tunnel ────────────────────────────────────────
+- name: "WF1 Setup 1/3 — Establish SOCKS tunnel"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    acc_id:         "{{ blueid_shortcode }}"
+    transaction_id: "{{ tower_job_id }}"
+  roles:
+    - role: ansible-role-event-socks-tunnel
+ 
+# ── Play 2: Tower scratch subdir ────────────────────────────────
+- name: "WF1 Setup 2/3 — Prepare Tower scratch dir for {{ change_window_id }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false          # ← EE container has no sudo — never escalate on localhost
+  roles:
+    - cleanup_tower_scratch
+  # Role: deletes Tower scratch subdirs older than scratch_retain_days (1 day)
+  # then creates a fresh subdir: {{ tower_scratch_base }}/{{ change_window_id }}/
+ 
+# ── Play 3: Central indir subdir ────────────────────────────────
+- name: "WF1 Setup 3/3 — Create central input dir for {{ change_window_id }}"
+  hosts: central
+  gather_facts: false
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  tasks:
+ 
+    - name: "Create central indir subdir for {{ change_window_id }}"
+      ansible.builtin.file:
+        path: "{{ central_indir }}/{{ change_window_id }}"
+        state: directory
+        mode: '0755'
+      # NOTE: Creates a NEW empty directory for this window.
+      # Other CHG subdirs already on central are not touched.
+      # No global wipe — no race condition risk.
+ 
+    - name: "Create central outdir subdir for {{ change_window_id }}"
+      ansible.builtin.file:
+        path: "{{ central_outdir }}/{{ change_window_id }}"
+        state: directory
+        mode: '0755'

@@ -1,0 +1,7 @@
+---
+# roles/cleanup_central_server/defaults/main.yml
+central_indir:        "/tmp/all_pre_post_reports"
+central_outdir:       "/tmp/consolidated_reports"
+archive_base_dir:     "/tmp/rhel_healthcheck_archives"
+central_retain_days:  30
+archive_keep_count:   6

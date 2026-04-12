@@ -1,0 +1,392 @@
+---
+# roles/publish_reports_to_apache/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Publish consolidated HTML reports to a per-CHG subdir
+#           under Apache's document root.
+#
+#   Structure:
+#     /var/www/htdocs/healthcheck-reports/
+#         index.html                         ← all windows, newest first
+#         CHG0000004/
+#             index.html                     ← per-window landing page
+#             consolidated_pre_report.html
+#             consolidated_post_report.html    (WF2 only)
+#             consolidated_compare_report.html (WF2 only)
+#         MI-INC000001/
+#             ...
+#
+#   Access:
+#     All windows  : http://apptuv9704/healthcheck-reports/
+#     Per-window   : http://apptuv9704/healthcheck-reports/<ID>/
+#
+# CALLED FROM:
+#   WF1 — wf1_consolidate.yml  Play 3
+#     report_files: [consolidated_pre_report.html]
+#   WF2 — wf2_consolidate.yml  Play 6
+#     report_files: [consolidated_pre_report.html,
+#                    consolidated_post_report.html,
+#                    consolidated_compare_report.html]
+# ----------------------------------------------------------------
+
+# ── 1. Ensure parent and per-window publish directories exist ────
+- name: "Ensure Apache parent publish directory exists"
+  ansible.builtin.file:
+    path:  "{{ apache_docroot }}/{{ apache_reports_subdir }}"
+    state: directory
+    owner: apache
+    group: apache
+    mode:  '0755'
+
+- name: "Ensure Apache per-window directory exists: {{ change_window_id }}"
+  ansible.builtin.file:
+    path:  "{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ change_window_id }}"
+    state: directory
+    owner: apache
+    group: apache
+    mode:  '0755'
+
+# ── 2. Restore SELinux context on directories ────────────────────
+- name: "Restore SELinux context on publish directories"
+  ansible.builtin.command: >
+    restorecon -Rv {{ apache_docroot }}/{{ apache_reports_subdir }}
+  register: restorecon_dir
+  changed_when: "'Relabeled' in restorecon_dir.stdout"
+
+# ── 3. Verify source report files exist ──────────────────────────
+- name: "Verify source report exists: {{ item }}"
+  ansible.builtin.stat:
+    path: "{{ central_outdir }}/{{ change_window_id }}/{{ item }}"
+  register: report_stat
+  loop: "{{ report_files }}"
+  loop_control:
+    label: "{{ item }}"
+
+- name: "Fail if any expected report file is missing"
+  ansible.builtin.fail:
+    msg: >
+      Report file not found:
+      {{ central_outdir }}/{{ change_window_id }}/{{ item.item }}
+      Ensure the consolidation play completed successfully.
+  loop: "{{ report_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+
+# ── 4. Publish reports into the per-window directory ─────────────
+- name: "Publish {{ item }} to {{ change_window_id }}/"
+  ansible.builtin.copy:
+    src:        "{{ central_outdir }}/{{ change_window_id }}/{{ item }}"
+    dest:       "{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ change_window_id }}/{{ item }}"
+    owner:      apache
+    group:      apache
+    mode:       '0644'
+    force:      yes
+    remote_src: yes
+  loop: "{{ report_files }}"
+  loop_control:
+    label: "{{ item }}"
+
+# ── 5. Check which reports are now present for this window ───────
+- name: "Check which reports are present for {{ change_window_id }}"
+  ansible.builtin.stat:
+    path: "{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ change_window_id }}/{{ item }}"
+  register: chg_stat
+  loop:
+    - "consolidated_pre_report.html"
+    - "consolidated_post_report.html"
+    - "consolidated_compare_report.html"
+  loop_control:
+    label: "{{ item }}"
+
+- name: "Set report availability facts for {{ change_window_id }}"
+  ansible.builtin.set_fact:
+    pre_available:     "{{ chg_stat.results[0].stat.exists }}"
+    post_available:    "{{ chg_stat.results[1].stat.exists }}"
+    compare_available: "{{ chg_stat.results[2].stat.exists }}"
+    all_available:     "{{ chg_stat.results[0].stat.exists and
+                           chg_stat.results[1].stat.exists and
+                           chg_stat.results[2].stat.exists }}"
+
+# ── 6. Generate per-window index.html ────────────────────────────
+#   Uses only pre_available / post_available / compare_available.
+#   Does NOT use chg_status_list (that is built later for the top-level index).
+- name: "Generate per-window index.html for {{ change_window_id }}"
+  ansible.builtin.copy:
+    dest:  "{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ change_window_id }}/index.html"
+    owner: apache
+    group: apache
+    mode:  '0644'
+    force: yes
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Health Check — {{ change_window_id }}</title>
+        <style>
+          body  { font-family: Arial, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 20px; }
+          .back { font-size: 0.85em; margin-bottom: 14px; }
+          .back a { color: #2E75B6; text-decoration: none; }
+          h1    { color: #1F3864; border-bottom: 2px solid #2E75B6; padding-bottom: 8px; margin-bottom: 6px; }
+          .meta { color: #555; font-size: 0.85em; margin-bottom: 18px; }
+          ul    { list-style: none; padding: 0; }
+          li    { margin: 10px 0; display: flex; align-items: center; gap: 10px; }
+          a.btn { display: inline-block; padding: 10px 22px; background: #2E75B6;
+                  color: #fff; text-decoration: none; border-radius: 4px; min-width: 240px; }
+          a.btn:hover { background: #1F5C9E; }
+          a.cmp { background: #1F6633; }
+          a.cmp:hover { background: #174d26; }
+          .pending { display: inline-block; padding: 10px 22px; background: #f5f5f5;
+                     color: #999; border-radius: 4px; min-width: 240px;
+                     border: 1px dashed #ccc; font-size: 0.9em; }
+          .ok   { background: #e6f4ea; color: #1a7a30; padding: 3px 10px;
+                  border-radius: 10px; font-size: 0.78em; border: 1px solid #a8d5b0; }
+          .wait { background: #fff8e1; color: #b08000; padding: 3px 10px;
+                  border-radius: 10px; font-size: 0.78em; border: 1px solid #ffe082; }
+          .notice     { background: #fff8e1; border-left: 4px solid #f0a500;
+                        padding: 10px 14px; font-size: 0.85em; margin-bottom: 18px;
+                        border-radius: 0 4px 4px 0; }
+          .notice.all { background: #e6f4ea; border-left-color: #1a7a30; }
+          footer { color: #aaa; font-size: 0.78em; margin-top: 28px;
+                   border-top: 1px solid #eee; padding-top: 10px; }
+        </style>
+      </head>
+      <body>
+        <div style="
+          width: 100%;
+          text-align: right;
+          padding-right: 5px;
+          font-size: 11px;
+          font-weight: bold;
+          color: #008B8B;
+          margin-top: -15px;
+          margin-bottom: 6px;
+        ">
+          Developed By: Navanath Dhavale
+        </div>
+        <p class="back"><a href="../">&#8592; All Change Windows</a></p>
+        <h1>{{ change_window_id }}</h1>
+        <p class="meta">Last updated: {{ ansible_date_time.date }} {{ ansible_date_time.time }} UTC</p>
+
+        {% if all_available %}
+        <div class="notice all">&#10003; All three reports available — maintenance window complete.</div>
+        {% else %}
+        <div class="notice">&#9432; Pre-maintenance report available. Post &amp; Compare will appear after WF2 completes.</div>
+        {% endif %}
+
+        <ul>
+          <li>
+            {% if pre_available %}
+            <a class="btn" href="consolidated_pre_report.html">Pre-Maintenance Report</a>
+            <span class="ok">&#10003; Ready</span>
+            {% else %}
+            <span class="pending">Pre-Maintenance Report</span>
+            <span class="wait">&#9679; Pending</span>
+            {% endif %}
+          </li>
+          <li>
+            {% if post_available %}
+            <a class="btn" href="consolidated_post_report.html">Post-Maintenance Report</a>
+            <span class="ok">&#10003; Ready</span>
+            {% else %}
+            <span class="pending">Post-Maintenance Report</span>
+            <span class="wait">&#9679; After WF2</span>
+            {% endif %}
+          </li>
+          <li>
+            {% if compare_available %}
+            <a class="btn cmp" href="consolidated_compare_report.html">&#9733; Pre & Post - Compare Report</a>
+            <span class="ok">&#10003; Ready</span>
+            {% else %}
+            <span class="pending">&#9733; Pre & Post - Compare Report</span>
+            <span class="wait">&#9679; After WF2</span>
+            {% endif %}
+          </li>
+        </ul>
+        <footer>Reports retained 30 days, then ZIP-archived on central server.</footer>
+      </body>
+      </html>
+
+# ── 7. Scan all published windows — sorted by last-modified time ──
+#   Uses ls -dt (modified time descending = newest first).
+#   No name filter — picks up CHG*, MI-INC*, INC*, or any format.
+- name: "Find all published windows — sorted newest first by directory mtime"
+  ansible.builtin.shell: |
+    ls -dt {{ apache_docroot }}/{{ apache_reports_subdir }}/*/  2>/dev/null \
+    | sed 's|/$||' \
+    | xargs -I{} basename {}
+  args:
+    executable: /bin/bash
+  register: window_dirs
+  changed_when: false
+
+# ── 8. Build status line for each window ─────────────────────────
+- name: "Build status for each published window"
+  ansible.builtin.shell: |
+    DIR="{{ apache_docroot }}/{{ apache_reports_subdir }}/{{ item }}"
+    PRE="N"; POST="N"; CMP="N"
+    MTIME=$(stat -c '%y' "${DIR}" 2>/dev/null | cut -c1-16 || echo "")
+    [ -f "${DIR}/consolidated_pre_report.html" ]     && PRE="Y"
+    [ -f "${DIR}/consolidated_post_report.html" ]    && POST="Y"
+    [ -f "${DIR}/consolidated_compare_report.html" ] && CMP="Y"
+    echo "{{ item }}|${PRE}|${POST}|${CMP}|${MTIME}"
+  args:
+    executable: /bin/bash
+  loop: "{{ window_dirs.stdout_lines }}"
+  loop_control:
+    label: "{{ item }}"
+  register: window_status_raw
+  changed_when: false
+
+- name: "Set window status list fact"
+  ansible.builtin.set_fact:
+    chg_status_list: "{{ window_status_raw.results | map(attribute='stdout') | list }}"
+
+# ── 9. Rebuild top-level index.html — newest window first ────────
+- name: "Rebuild top-level index.html"
+  ansible.builtin.copy:
+    dest:  "{{ apache_docroot }}/{{ apache_reports_subdir }}/index.html"
+    owner: apache
+    group: apache
+    mode:  '0644'
+    force: yes
+    content: |
+      <!DOCTYPE html>
+      <html lang="en">
+      <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>RHEL Health Check On Fleet Of Server - Reports</title>
+        <style>
+          body   { font-family: Arial, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 20px; }
+          h1     { color: #1F3864; border-bottom: 2px solid #2E75B6; padding-bottom: 8px; }
+          .sub   { color: #555; font-size: 0.85em; margin: 6px 0 20px; }
+          table  { width: 100%; border-collapse: collapse; font-size: 0.9em; }
+          th     { background: #1F3864; color: #fff; padding: 10px 14px; text-align: left; font-weight: 600; }
+          td     { padding: 9px 14px; border-bottom: 1px solid #e8ecf0; vertical-align: middle; }
+          tr:nth-child(even) td { background: #f5f8fc; }
+          tr:hover td { background: #eaf1fb; }
+          a.chg  { color: #1F3864; font-weight: 700; text-decoration: none;
+                   font-family: monospace; font-size: 1em; }
+          a.chg:hover { color: #2E75B6; text-decoration: underline; }
+          .ic    { display: inline-block; padding: 2px 10px; border-radius: 10px;
+                   font-size: 0.78em; font-weight: 600; text-align: center; min-width: 48px; }
+          .y     { background: #e6f4ea; color: #1a7a30; border: 1px solid #a8d5b0; }
+          .n     { background: #f5f5f5; color: #bbb;    border: 1px solid #e0e0e0; }
+          .part  td { background: #fffdf0; }
+          .status-done { color: #1a7a30; font-weight: 600; }
+          .status-part { color: #b08000; }
+          .extra-row { display: none; }
+          .more-row td { text-align: center; background: #f0f4fa; padding: 10px; }
+          .show-btn { font-size: 0.85em; color: #2E75B6; cursor: pointer;
+                      background: none; border: 1px solid #2E75B6;
+                      padding: 5px 16px; border-radius: 4px; }
+          .show-btn:hover { background: #eaf1fb; }
+          footer { color: #aaa; font-size: 0.78em; margin-top: 28px;
+                   border-top: 1px solid #eee; padding-top: 10px; }
+        </style>
+      </head>
+      <body>
+      <body>
+        <div style="
+          width: 100%;
+          text-align: right;
+          padding-right: 5px;
+          font-size: 11px;
+          font-weight: bold;
+          color: #008B8B;
+          margin-top: -15px;
+          margin-bottom: 6px;
+        ">
+          Developed By: Navanath Dhavale
+        </div>
+        <h1>RHEL Health Check On Fleet Of Server - Reports</h1>
+        <p class="sub">
+          Central server: apptuv9704 &nbsp;|&nbsp;
+          Updated: {{ ansible_date_time.date }} {{ ansible_date_time.time }} UTC &nbsp;|&nbsp;
+          {{ chg_status_list | length }} window(s) &nbsp;|&nbsp;
+          Retention: 30 days, then ZIP-archived
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Change Window</th>
+              <th>Last Modified</th>
+              <th style="text-align:center">PRE</th>
+              <th style="text-align:center">POST</th>
+              <th style="text-align:center">COMPARE</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+      {% for entry in chg_status_list %}
+      {% set parts = entry.split('|') %}
+      {% set chg   = parts[0] %}
+      {% set pre   = parts[1] %}
+      {% set post  = parts[2] %}
+      {% set cmp   = parts[3] %}
+      {% set mtime = parts[4] if parts | length > 4 else '' %}
+      {% if pre == 'Y' and post == 'Y' and cmp == 'Y' %}
+      {% set stcls = 'status-done' %}
+      {% set stlbl = '&#10003; Complete' %}
+      {% set rowcls = '' %}
+      {% elif pre == 'Y' %}
+      {% set stcls = 'status-part' %}
+      {% set stlbl = '&#9679; PRE only &mdash; awaiting WF2' %}
+      {% set rowcls = 'part' %}
+      {% else %}
+      {% set stcls = '' %}
+      {% set stlbl = '&mdash;' %}
+      {% set rowcls = '' %}
+      {% endif %}
+            <tr class="{{ rowcls }}{% if loop.index > 20 %} extra-row{% endif %}">
+              <td><a class="chg" href="{{ chg }}/">{{ chg }}</a></td>
+              <td style="font-family:monospace;font-size:0.85em;color:#666;">{{ mtime }}</td>
+              <td style="text-align:center"><span class="ic {{ 'y' if pre == 'Y' else 'n' }}">{{ '&#10003;' if pre == 'Y' else '&mdash;' }}</span></td>
+              <td style="text-align:center"><span class="ic {{ 'y' if post == 'Y' else 'n' }}">{{ '&#10003;' if post == 'Y' else '&mdash;' }}</span></td>
+              <td style="text-align:center"><span class="ic {{ 'y' if cmp == 'Y' else 'n' }}">{{ '&#10003;' if cmp == 'Y' else '&mdash;' }}</span></td>
+              <td class="{{ stcls }}">{{ stlbl }}</td>
+            </tr>
+      {% endfor %}
+      {% if chg_status_list | length > 20 %}
+            <tr class="more-row" id="more-row">
+              <td colspan="6">
+                <button class="show-btn" onclick="showAll()">
+                  &#9660; Show all {{ chg_status_list | length }} windows
+                  ({{ (chg_status_list | length) - 20 }} more hidden)
+                </button>
+              </td>
+            </tr>
+      {% endif %}
+          </tbody>
+        </table>
+        <footer>
+          Reports retained 30 days on central server, then ZIP-archived to
+          /tmp/rhel_healthcheck_archives/. Apache subdirs removed automatically
+          when archived. Last 6 archives (~6 months) retained.
+        </footer>
+        <script>
+          function showAll() {
+            document.querySelectorAll('.extra-row').forEach(function(r){r.style.display='';});
+            var m = document.getElementById('more-row');
+            if (m) m.style.display = 'none';
+          }
+        </script>
+      </body>
+      </html>
+
+# ── 10. Restore SELinux context on all published files ───────────
+- name: "Restore SELinux context on all published files"
+  ansible.builtin.command: >
+    restorecon -Rv {{ apache_docroot }}/{{ apache_reports_subdir }}
+  register: restorecon_files
+  changed_when: "'Relabeled' in restorecon_files.stdout"
+
+# ── 11. Display the published URLs ───────────────────────────────
+- name: "Reports published — access URLs"
+  ansible.builtin.debug:
+    msg:
+      - "Reports published successfully for {{ change_window_id }}."
+      - "All windows : http://{{ inventory_hostname }}/{{ apache_reports_subdir }}/"
+      - "This window : http://{{ inventory_hostname }}/{{ apache_reports_subdir }}/{{ change_window_id }}/"

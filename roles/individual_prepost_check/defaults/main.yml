@@ -1,0 +1,9 @@
+---
+# roles/individual_prepost_check/defaults/main.yml
+hc_mode:            "pre"       # overridden to "post" in wf2_fleet.yml
+target_script_dir:  "/tmp/scripts"
+target_outdir:      "/tmp/prepostchecks/{{ change_window_id }}"
+tower_scratch_dir:  "{{ tower_scratch_base }}/{{ change_window_id }}"
+healthcheck_script: "rhel_pre_post_compare_healthchecks.py"
+async_timeout:      600
+async_poll:         15

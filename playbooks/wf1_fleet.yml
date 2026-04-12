@@ -1,0 +1,91 @@
+---
+# ================================================================
+# playbooks/wf1_fleet.yml
+# ================================================================
+# Tower Job Template : WF1-Step2-Fleet-PRE
+# Part of Workflow   : WF1-Pre-Maintenance
+# Runs               : AFTER wf1_setup.yml (on success)
+# Followed by        : wf1_consolidate.yml (WF1-Step3) on success
+# ----------------------------------------------------------------
+# TOWER SETTINGS (set exactly as shown):
+#   Playbook   : playbooks/wf1_fleet.yml
+#   Inventory  : unix_RHEL-HC_Server_Inventory
+#   Forks      : 20–50  (tune to fleet size — see slicing table)
+#   Job Slicing: 2–10   ← SAFE — fleet_servers play only
+#   Timeout    : 3600
+#   Survey     : disabled (change_window_id inherited from Workflow Template)
+#   Credentials: lhop_proxy + unix_cred
+#   EE         : lbg_ansible_kyndryl-2.15_calin
+# ----------------------------------------------------------------
+# SLICING GUIDE (set on this template — always match WF2-Step1-Fleet-POST):
+#   Fleet size    Forks  Slices  Servers/slice
+#   ─────────────────────────────────────────
+#   20  servers    20      1         20
+#   50  servers    20      2         25
+#   100 servers    20      5         20
+#   200 servers    50      4         50
+#   500 servers    50      5        100
+#   1000 servers   50     10        100
+# ----------------------------------------------------------------
+# What this playbook does (2 plays):
+#   Play 1 — Establish SOCKS tunnel (localhost)
+#   Play 2 — Run PRE health check on fleet servers
+#             Fetch CSV flat to Tower scratch/{{ change_window_id }}/
+#
+# ── WHY THERE IS NO PUSH PLAY HERE ──────────────────────────────
+# Tower job slicing divides fleet_servers into N independent Ansible
+# worker processes.  Each worker receives ONLY its slice of
+# fleet_servers in its inventory — the 'central' group is NOT
+# present inside any slice worker.
+#
+# Any play targeting "hosts: central" inside this playbook will
+# silently skip on every slice with:
+#   skipping: no hosts matched
+#
+# This was confirmed in production (jobs 1184570 and 1184571):
+# the push skipped even in a perfectly clean slice with zero
+# host failures, proving it is a structural issue not caused by
+# any per-host error.
+#
+# The push is moved to wf1_consolidate.yml (Play 2) which always
+# runs with Job Slicing = 1 — 'central' is fully in scope, all
+# slice workers have finished, and every CSV is on Tower scratch.
+# One sequential push covers the complete fleet safely.
+#
+# This is durable irrespective of fleet size or slice count:
+#   20 servers / 1 slice   → works correctly
+#   109 servers / 5 slices → works correctly
+#   1000 servers / 10 slices → works correctly
+# ================================================================
+
+# ── Play 1: SOCKS tunnel ─────────────────────────────────────────
+# Required for fleet server connectivity via lhop_proxy.
+# Each Job Template runs in its own EE container — tunnel from
+# wf1_setup.yml does NOT carry over to this template.
+- name: "WF1 Fleet 1/2 — Establish SOCKS tunnel"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    acc_id:         "{{ blueid_shortcode }}"
+    transaction_id: "{{ tower_job_id }}"
+  roles:
+    - role: ansible-role-event-socks-tunnel
+
+# ── Play 2: PRE health check on fleet servers ───────────────────
+# Runs 95 checks per server in parallel across this slice.
+# Each host fetches its CSV flat into Tower scratch:
+#   {{ tower_scratch_base }}/{{ change_window_id }}/pre_HOSTNAME_TS.csv
+# CSVs accumulate across all slices on the shared Tower scratch path.
+# Push to central happens once in wf1_consolidate.yml after all
+# slices complete — never here.
+- name: "WF1 Fleet 2/2 — Run PRE health checks on fleet servers"
+  hosts: fleet_servers
+  gather_facts: false
+  max_fail_percentage: 20
+  become: "{{ (ansible_user | default(ansible_ssh_user | default(''))) != 'root' }}"
+  vars:
+    hc_mode: "pre"
+  roles:
+    - individual_prepost_check

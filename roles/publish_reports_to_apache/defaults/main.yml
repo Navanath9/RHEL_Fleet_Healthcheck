@@ -1,0 +1,20 @@
+---
+# roles/publish_reports_to_apache/defaults/main.yml
+
+# Apache document root on apptuv9704
+# Confirmed via: grep DocumentRoot /etc/httpd/conf/httpd.conf
+apache_docroot: "/var/www/htdocs"
+
+# Fixed publish directory — all reports always land here.
+# Permanent bookmark: http://apptuv9704/healthcheck-reports/
+apache_reports_subdir: "healthcheck-reports"
+
+# Source consolidated reports directory (set in group_vars/all.yml)
+central_outdir: "/tmp/consolidated_reports"
+
+# The three fixed-name HTML files produced by Plays 2-4.
+# These are overwritten on every WF2 run with the latest output.
+report_files:
+  - "consolidated_pre_report.html"
+  - "consolidated_post_report.html"
+  - "consolidated_compare_report.html"

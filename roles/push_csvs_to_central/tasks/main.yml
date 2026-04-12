@@ -1,0 +1,122 @@
+---
+# roles/push_csvs_to_central/tasks/main.yml
+# ----------------------------------------------------------------
+# PURPOSE : Push CSVs from Tower scratch → central server.
+#           Called from:
+#             wf1_consolidate.yml Play 2  — pushes pre_*.csv
+#             wf2_consolidate.yml Play 2  — pushes post_*.csv
+#
+# WHY THIS RUNS IN THE CONSOLIDATE PLAYBOOK (NOT THE FLEET PLAYBOOK)
+# ----------------------------------------------------------------
+# Tower job slicing runs wf1_fleet.yml / wf2_fleet.yml as N
+# independent Ansible processes, each with only its fleet_servers
+# slice in inventory.  The 'central' group is never in scope inside
+# a slice worker — any play targeting 'central' silently skips.
+#
+# The consolidate playbooks always run with Job Slicing = 1 and have
+# full inventory scope.  They are launched by Tower only after ALL
+# slice workers finish, so every CSV is already on Tower scratch
+# before this role executes.
+#
+# METHOD  : ansible.builtin.copy with src on Tower controller (localhost
+#           context of the 'central' play) and dest on central remote.
+#           Ansible reads src from the Tower EE filesystem and writes
+#           to the remote central over the SOCKS-proxied SSH connection.
+#
+# BECOME NOTE
+# ----------------------------------------------------------------
+# The play that calls this role targets 'central' and uses dynamic
+# become (become: true when ansible_user != root).  That become is
+# correct for tasks running ON central (file creation, copy dest).
+#
+# The pre-flight task uses delegate_to: localhost to inspect Tower
+# scratch on the EE controller node.  The EE container has NO sudo
+# binary — become MUST be explicitly disabled on that task or Ansible
+# will try to run sudo inside the EE and fail with:
+#   /bin/sh: sudo: command not found  (rc: 12)
+#
+# Rule: any task with delegate_to: localhost must have become: false.
+#
+# GUARDS  : Pre-flight count (scratch, localhost, become:false)
+#           + post-push count (central, normal become)
+#           — fails loudly if either count is 0.
+# ----------------------------------------------------------------
+
+# ── Pre-flight: verify CSVs exist on Tower scratch ───────────────
+# Runs on the Tower EE controller node (delegate_to: localhost).
+# become: false is REQUIRED — the EE container has no sudo binary.
+# Counts *.csv in Tower scratch before the push starts.
+# Fails immediately with a clear message if scratch is empty so
+# engineers know the fleet checks failed before any push is attempted.
+- name: "PUSH | Pre-flight — count CSVs in Tower scratch for {{ change_window_id }}"
+  ansible.builtin.find:
+    paths:    "{{ tower_scratch_dir }}"
+    patterns: "*.csv"
+    recurse:  false
+  register:    scratch_csv_find
+  delegate_to: localhost
+  become:      false          # EE container has no sudo — must not escalate on localhost
+
+- name: "PUSH | Pre-flight — fail if Tower scratch is empty (all fleet checks may have failed)"
+  ansible.builtin.fail:
+    msg: >
+      PUSH ABORTED: No CSV files found in {{ tower_scratch_dir }} on Tower controller.
+      This means either all fleet health checks failed to produce output, or the
+      fetch step in individual_prepost_check did not complete for any host.
+      Check the fleet job logs for failures before re-running.
+  when: scratch_csv_find.matched == 0
+
+- name: "PUSH | Pre-flight — {{ scratch_csv_find.matched }} CSV(s) ready in Tower scratch"
+  ansible.builtin.debug:
+    msg: >
+      Found {{ scratch_csv_find.matched }} CSV(s) in {{ tower_scratch_dir }}.
+      Pushing to central: {{ central_indir }}/{{ change_window_id }}/
+
+# ── Ensure destination directory exists on central ───────────────
+# Runs ON central — normal become applies (not delegated).
+- name: "PUSH | Ensure central indir exists for {{ change_window_id }}"
+  ansible.builtin.file:
+    path:  "{{ central_indir }}/{{ change_window_id }}"
+    state: directory
+    mode:  '0755'
+
+# ── Push all CSVs Tower scratch → central ────────────────────────
+# ansible.builtin.copy with a trailing slash on src copies the
+# CONTENTS of tower_scratch_dir (all *.csv files) into the dest
+# directory on central, preserving flat structure.
+# Runs ON central — Ansible reads src from the Tower EE filesystem
+# (controller context) and writes dest to the remote central host.
+# Idempotent: re-running overwrites existing files safely.
+- name: "PUSH | Copy all CSVs from Tower scratch to central server"
+  ansible.builtin.copy:
+    src:            "{{ tower_scratch_dir }}/"
+    dest:           "{{ central_indir }}/{{ change_window_id }}/"
+    mode:           '0644'
+    directory_mode: '0755'
+
+# ── Post-push: verify count on central ───────────────────────────
+# Runs ON central — normal become applies (not delegated).
+# Confirms the files actually landed on central.  Fails loudly if
+# zero CSVs are present after the copy — catches permission errors,
+# path mismatches, disk space issues, or SOCKS tunnel drops.
+- name: "PUSH | Post-push — count CSVs now on central for {{ change_window_id }}"
+  ansible.builtin.find:
+    paths:    "{{ central_indir }}/{{ change_window_id }}"
+    patterns: "*.csv"
+    recurse:  false
+  register: central_csv_find
+
+- name: "PUSH | Post-push — fail if no CSVs landed on central (copy may have failed)"
+  ansible.builtin.fail:
+    msg: >
+      PUSH FAILED: 0 CSV files found in {{ central_indir }}/{{ change_window_id }}
+      on central after the copy completed.
+      Check: directory permissions, disk space, SOCKS tunnel stability.
+  when: central_csv_find.matched == 0
+
+- name: "PUSH | Post-push — {{ central_csv_find.matched }} CSV(s) confirmed on central"
+  ansible.builtin.debug:
+    msg: >
+      SUCCESS: {{ central_csv_find.matched }} CSV(s) confirmed in
+      {{ central_indir }}/{{ change_window_id }}/ on central ({{ inventory_hostname }}).
+      Consolidation report will cover {{ central_csv_find.matched }} server(s).
